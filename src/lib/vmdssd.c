@@ -2,6 +2,7 @@
 // Copyright (C) 2022 Intel Corporation.
 
 /* System headers */
+#include <dirent.h>
 #include <errno.h>
 #include <limits.h>
 #include <stdint.h>
@@ -42,7 +43,6 @@ struct ibpi2value ibpi_to_attention[] = {
 /* VMD LED control ACPI DSM UUID (Intel VMD SSD LED interface) */
 static const char *VMD_LED_DSM_UUID = "6adb7146-32b8-4f9b-b771-18df1f420618";
 
-#define ACPI_DSM_DEVICE "/dev/vmd_dsm"
 #define VMD_DSM_IOCTL _IOW('A', 0x01, struct vmd_dsm_request)
 struct vmd_dsm_request {
 	char acpi_path[64];
@@ -52,8 +52,36 @@ struct vmd_dsm_request {
 	uint64_t arg;
 };
 
-static status_t vmdssd_acpi_led_control(struct block_device *device, enum led_ibpi_pattern ibpi);
-static status_t vmdssd_acpi_dsm_call(const char *guid_str, uint64_t function, uint64_t arg);
+static status_t vmdssd_acpi_led_control(struct block_device *device, enum led_ibpi_pattern ibpi,
+					const char *dsm_node);
+static status_t vmdssd_acpi_dsm_call(const char *dsm_node, const char *guid_str,
+				     uint64_t function, uint64_t arg);
+
+/* The kernel registers the DSM misc device as a child of the VMD PCI device. */
+static bool vmdssd_get_dsm_node(const char *cntrl_path, char *node, size_t size)
+{
+	char misc_path[PATH_MAX + sizeof("/misc")];
+	struct dirent *entry;
+	bool found = false;
+	DIR *dir;
+
+	snprintf(misc_path, sizeof(misc_path), "%s/misc", cntrl_path);
+	dir = opendir(misc_path);
+	if (!dir)
+		return false;
+
+	while ((entry = readdir(dir)) != NULL) {
+		if (strncmp(entry->d_name, "vmd", 3) != 0)
+			continue;
+
+		snprintf(node, size, "/dev/%s", entry->d_name);
+		found = true;
+		break;
+	}
+	closedir(dir);
+
+	return found;
+}
 
 static char *get_slot_from_syspath(const char *path)
 {
@@ -203,6 +231,7 @@ status_t vmdssd_write(struct block_device *device, enum led_ibpi_pattern ibpi)
 {
 	struct pci_slot *slot;
 	char *short_name = strrchr(device->sysfs_path, '/');
+	char dsm_node[PATH_MAX];
 	int ret;
 
 	if (short_name)
@@ -223,8 +252,8 @@ status_t vmdssd_write(struct block_device *device, enum led_ibpi_pattern ibpi)
 		return STATUS_NULL_POINTER;
 	}
 
-	if (access(ACPI_DSM_DEVICE, F_OK) == 0)
-		ret = vmdssd_acpi_led_control(device, ibpi);
+	if (vmdssd_get_dsm_node(device->cntrl->sysfs_path, dsm_node, sizeof(dsm_node)))
+		ret = vmdssd_acpi_led_control(device, ibpi, dsm_node);
 	else
 		ret = vmdssd_write_attention_buf(slot, ibpi);
 
@@ -282,7 +311,8 @@ static bool vmdssd_get_rootport_bdf_from_syspath(const char *sysfs_path,
     return false;
 }
 
-static status_t vmdssd_acpi_led_control(struct block_device *device, enum led_ibpi_pattern ibpi)
+static status_t vmdssd_acpi_led_control(struct block_device *device, enum led_ibpi_pattern ibpi,
+					const char *dsm_node)
 {
     uint64_t led_function, led_arg;
 	uint8_t led_state = 0, bus = 0, dev = 0, fn = 0;
@@ -336,7 +366,7 @@ static status_t vmdssd_acpi_led_control(struct block_device *device, enum led_ib
               ((uint64_t)fn  << 8)  |
               (uint64_t)led_state;
 
-    ret = vmdssd_acpi_dsm_call(VMD_LED_DSM_UUID, led_function, led_arg);
+    ret = vmdssd_acpi_dsm_call(dsm_node, VMD_LED_DSM_UUID, led_function, led_arg);
     
     if (ret == STATUS_SUCCESS) {
         return STATUS_SUCCESS;
@@ -344,8 +374,8 @@ static status_t vmdssd_acpi_led_control(struct block_device *device, enum led_ib
 	return ret;
 }
 
-static status_t vmdssd_acpi_dsm_call(const char *guid_str,
-			       uint64_t function, uint64_t arg)
+static status_t vmdssd_acpi_dsm_call(const char *dsm_node, const char *guid_str,
+				     uint64_t function, uint64_t arg)
 {
 	static uuid_t cached_guid;
 	static bool guid_parsed = false;
@@ -361,7 +391,7 @@ static status_t vmdssd_acpi_dsm_call(const char *guid_str,
 		guid_parsed = true;
 	}
 
-	fd = open(ACPI_DSM_DEVICE, O_RDWR);
+	fd = open(dsm_node, O_RDWR);
 	if (fd < 0) {
 		lib_log(NULL, LED_LOG_LEVEL_DEBUG,
 			"Failed to open ACPI DSM device: %s", strerror(errno));
